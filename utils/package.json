@@ -1,7 +1,7 @@
 {
-  "name": "ai-resume-analyzer",
+  "name": "utils",
   "version": "1.0.0",
-  "description": "AI Resume Analyzer Backend",
+  "description": "ZaykaDrop Utils & Media Upload Microservice",
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",

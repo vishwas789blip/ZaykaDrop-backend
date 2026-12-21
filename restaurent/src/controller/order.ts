@@ -31,12 +31,13 @@ export const createOrder = tryCatch(async (req: AuthenticatedRequest, res) => {
     return res.status(400).json({ message: "Address is required" });
   }
 
-  if (typeof distance !== "number" || distance <= 0) {
+  if (typeof distance !== "number" || !Number.isFinite(distance) || distance <= 0) {
     return res.status(400).json({ message: "Valid distance is required" });
   }
 
-  if (!paymentMethod) {
-    return res.status(400).json({ message: "Payment method is required" });
+  const ALLOWED_PAYMENT_METHODS = ["COD", "Razorpay", "Stripe"];
+  if (!paymentMethod || !ALLOWED_PAYMENT_METHODS.includes(paymentMethod)) {
+    return res.status(400).json({ message: "Valid payment method is required" });
   }
 
   const address = await findAddressByIdAndUser(addressId, user._id.toString());
@@ -167,7 +168,8 @@ export const createOrder = tryCatch(async (req: AuthenticatedRequest, res) => {
 
 // FETCH FOR PAYMENT
 export const fetchOrderForPayment = tryCatch(async (req: AuthenticatedRequest, res) => {
-  if (req.headers["x-internal-key"] !== process.env.INTERNAL_SERVICE_KEY) {
+  const internalKey = process.env.INTERNAL_SERVICE_KEY;
+  if (!internalKey || req.headers["x-internal-key"] !== internalKey) {
     return res.status(403).json({ message: "Forbidden" });
   }
 
@@ -221,7 +223,8 @@ export const fetchRestaurantOrders = tryCatch(
     }
 
     const { status, limit: limitParam } = req.query;
-    const limit = limitParam ? Number(limitParam) : 0;
+    const parsedLimit = limitParam ? Number(limitParam) : 0;
+    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.floor(parsedLimit) : 0;
     const statuses =
       status && typeof status === "string"
         ? status.split(",").map((s) => s.trim())
@@ -306,7 +309,7 @@ export const updateOrderStatus = tryCatch(
         console.log("Publishing order to RabbitMQ for rider assignment", updatedOrder._id);
 
         await publishEvent(
-          process.env.ORDER_READY_QUEUE as string,
+          process.env.ORDER_READY_QUEUE || "order_ready_queue",
           "order_ready_for_rider",
           {
             orderId: updatedOrder._id,
@@ -365,7 +368,8 @@ export const fetchSingleOrder = tryCatch(async (req: AuthenticatedRequest, res) 
 });
 
 export const assignRiderToOrder = tryCatch(async (req, res) => {
-  if (req.headers["x-internal-key"] !== process.env.INTERNAL_SERVICE_KEY) {
+  const internalKey = process.env.INTERNAL_SERVICE_KEY;
+  if (!internalKey || req.headers["x-internal-key"] !== internalKey) {
     return res.status(403).json({ message: "Forbidden" });
   }
 
@@ -487,7 +491,8 @@ export const assignRiderToOrder = tryCatch(async (req, res) => {
 });
 
 export const getCurrentOrdersForRider = tryCatch(async (req, res) => {
-  if (req.headers["x-internal-key"] !== process.env.INTERNAL_SERVICE_KEY) {
+  const internalKey = process.env.INTERNAL_SERVICE_KEY;
+  if (!internalKey || req.headers["x-internal-key"] !== internalKey) {
     return res.status(403).json({ message: "Forbidden" });
   }
 
@@ -506,14 +511,15 @@ export const getCurrentOrdersForRider = tryCatch(async (req, res) => {
     riderAmount:
       doc.riderAmount && doc.riderAmount > 0
         ? doc.riderAmount
-        : Math.ceil(doc.distance || 3) * 17,
+        : Math.max(45, Math.ceil(doc.distance || 3) * 18),
   }));
 
   return res.status(200).json({ orders });
 });
 
 export const getRiderOrderHistory = tryCatch(async (req, res) => {
-  if (req.headers["x-internal-key"] !== process.env.INTERNAL_SERVICE_KEY) {
+  const internalKey = process.env.INTERNAL_SERVICE_KEY;
+  if (!internalKey || req.headers["x-internal-key"] !== internalKey) {
     return res.status(403).json({ message: "Forbidden" });
   }
 
@@ -532,20 +538,21 @@ export const getRiderOrderHistory = tryCatch(async (req, res) => {
     riderAmount:
       doc.riderAmount && doc.riderAmount > 0
         ? doc.riderAmount
-        : Math.ceil(doc.distance || 3) * 17,
+        : Math.max(45, Math.ceil(doc.distance || 3) * 18),
   }));
 
   return res.status(200).json({ orders });
 });
 
 export const updateOrderStatusRider = tryCatch(async (req, res) => {
-  if (req.headers["x-internal-key"] !== process.env.INTERNAL_SERVICE_KEY) {
+  const internalKey = process.env.INTERNAL_SERVICE_KEY;
+  if (!internalKey || req.headers["x-internal-key"] !== internalKey) {
     return res.status(403).json({
       message: "Forbidden",
     });
   }
 
-  const { orderId } = req.body;
+  const { orderId, riderId } = req.body;
 
   if (!orderId) {
     return res.status(400).json({ message: "Order ID is required" });
@@ -556,6 +563,12 @@ export const updateOrderStatusRider = tryCatch(async (req, res) => {
   if (!order) {
     return res.status(404).json({
       message: "Order not found",
+    });
+  }
+
+  if (!order.riderId || !riderId || order.riderId !== riderId) {
+    return res.status(403).json({
+      message: "Forbidden: This order is not assigned to you",
     });
   }
 
@@ -683,7 +696,8 @@ export const updateOrderStatusRider = tryCatch(async (req, res) => {
 });
 
 export const markOrderPaid = tryCatch(async (req, res) => {
-  if (req.headers["x-internal-key"] !== process.env.INTERNAL_SERVICE_KEY) {
+  const internalKey = process.env.INTERNAL_SERVICE_KEY;
+  if (!internalKey || req.headers["x-internal-key"] !== internalKey) {
     return res.status(403).json({ message: "Forbidden" });
   }
 

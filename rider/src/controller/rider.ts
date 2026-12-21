@@ -19,7 +19,7 @@ export const addRiderProfile = tryCatch(async (req: AuthenticatedRequest, res) =
   }
 
   if (user.role !== "rider") {
-    return res.status(403).json({ message: "Forbidden: Only riders can add a profile" });
+    return res.status(403).json({ message: "Forbidden: Only riders can toggle availability" });
   }
 
   const file = req.file;
@@ -127,7 +127,7 @@ export const toggleAvailability = tryCatch(async (req: AuthenticatedRequest, res
   }
 
   if (user.role !== "rider") {
-    return res.status(403).json({ message: "Forbidden: Only riders can add a profile" });
+    return res.status(403).json({ message: "Forbidden: Only riders can toggle availability" });
   }
 
   const { isAvailable, latitude, longitude } = req.body;
@@ -163,7 +163,11 @@ export const acceptOrder = tryCatch(async (req: AuthenticatedRequest, res) => {
   const { orderId } = req.params;
 
   if (!riderUserId) {
-    return res.status(400).json({ message: "Unauthorized" });
+    return res.status(401).json({ message: "Unauthorized" });
+  }
+
+  if (req.user?.role !== "rider") {
+    return res.status(403).json({ message: "Forbidden: Only riders can accept orders" });
   }
 
   const riderProfile = await findRiderByUserId(riderUserId);
@@ -210,7 +214,11 @@ export const acceptOrder = tryCatch(async (req: AuthenticatedRequest, res) => {
 export const fetchCurrentOrders = tryCatch(async (req: AuthenticatedRequest, res) => {
   const riderUserId = req.user?._id;
   if (!riderUserId) {
-    return res.status(400).json({ message: "Unauthorized" });
+    return res.status(401).json({ message: "Unauthorized" });
+  }
+
+  if (req.user?.role !== "rider") {
+    return res.status(403).json({ message: "Forbidden: Only riders can accept orders" });
   }
 
   const riderProfile = await findRiderByUserId(riderUserId);
@@ -230,7 +238,7 @@ export const fetchCurrentOrders = tryCatch(async (req: AuthenticatedRequest, res
     );
     const orders = (data.orders || []).map((order: any) => {
       if (!order.riderAmount || order.riderAmount <= 0) {
-        order.riderAmount = Math.ceil(Number(order.distance) || 3) * 17;
+        order.riderAmount = Math.max(45, Math.ceil(Number(order.distance) || 3) * 18);
       }
       return order;
     });
@@ -284,7 +292,8 @@ export const updateOrderStatusRider = tryCatch(async (req: AuthenticatedRequest,
 });
 
 export const setRiderAvailable = tryCatch(async (req, res) => {
-  if (req.headers["x-internal-key"] !== process.env.INTERNAL_SERVICE_KEY) {
+  const internalKey = process.env.INTERNAL_SERVICE_KEY;
+  if (!internalKey || req.headers["x-internal-key"] !== internalKey) {
     return res.status(403).json({ message: "Forbidden" });
   }
 
@@ -344,7 +353,7 @@ export const fetchOrderHistory = tryCatch(async (req: AuthenticatedRequest, res)
     );
     const orders = (data.orders || []).map((order: any) => {
       if (!order.riderAmount || order.riderAmount <= 0) {
-        order.riderAmount = Math.ceil(Number(order.distance) || 3) * 17;
+        order.riderAmount = Math.max(45, Math.ceil(Number(order.distance) || 3) * 18);
       }
       return order;
     });
@@ -388,7 +397,7 @@ export const getEarnings = tryCatch(async (req: AuthenticatedRequest, res) => {
       const amount =
         Number(order.riderAmount) > 0
           ? Number(order.riderAmount)
-          : Math.ceil(Number(order.distance) || 3) * 17;
+          : Math.max(45, Math.ceil(Number(order.distance) || 3) * 18);
       totalEarnings += amount;
 
       const orderDate = new Date(order.updatedAt || order.createdAt).getTime();

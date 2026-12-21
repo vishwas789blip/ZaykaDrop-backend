@@ -20,7 +20,7 @@ const allowedOrigins = process.env.CLIENT_URL
 app.use(
   cors({
     origin: allowedOrigins,
-    credentials: true,
+    credentials: allowedOrigins !== "*",
   })
 );
 

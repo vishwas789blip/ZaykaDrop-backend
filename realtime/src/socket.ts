@@ -5,10 +5,19 @@ import jwt from "jsonwebtoken";
 let io: Server;
 
 export const initSocket = (server: http.Server) => {
+  if (!process.env.JWT_SECRET) {
+    throw new Error("JWT_SECRET is missing in environment");
+  }
+
+  const allowedOrigins = process.env.CLIENT_URL
+    ? process.env.CLIENT_URL.split(",").map((s) => s.trim())
+    : "*";
+
   io = new Server(server, {
     cors: {
-      origin: "*",
+      origin: allowedOrigins,
       methods: ["GET", "POST"],
+      credentials: allowedOrigins !== "*",
     },
   });
 
@@ -57,16 +66,24 @@ export const initSocket = (server: http.Server) => {
     console.log(`Client connected: ${userId}`);
     console.log("Socket rooms:", [...socket.rooms]);
 
-    // Customer, rider, or seller joins the order-specific room
+    // Customer, rider, or seller joins an order-specific room only
     socket.on("join_order_room", (room: string) => {
-      if (room && typeof room === "string") {
+      if (
+        room &&
+        typeof room === "string" &&
+        (room.startsWith("order_") || room.startsWith("order:"))
+      ) {
         socket.join(room);
         console.log(`User ${userId} joined order room: ${room}`);
       }
     });
 
     socket.on("leave_order_room", (room: string) => {
-      if (room && typeof room === "string") {
+      if (
+        room &&
+        typeof room === "string" &&
+        (room.startsWith("order_") || room.startsWith("order:"))
+      ) {
         socket.leave(room);
         console.log(`User ${userId} left order room: ${room}`);
       }
@@ -74,7 +91,11 @@ export const initSocket = (server: http.Server) => {
 
     // Rider sends location updates via socket — broadcast directly to user and order rooms
     socket.on("rider:location-update", ({ userId: targetUserId, orderId, latitude, longitude }: { userId?: string; orderId?: string; latitude: number; longitude: number }) => {
-      console.log(`📍 Location update: lat=${latitude}, lng=${longitude}, order=${orderId}`);
+      if (user.role !== "rider") return;
+      if (typeof latitude !== "number" || typeof longitude !== "number" || !Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+        return;
+      }
+      console.log(`Location update: lat=${latitude}, lng=${longitude}, order=${orderId}`);
       if (targetUserId) {
         io.to(`user:${targetUserId}`).emit("rider:location-update", { latitude, longitude });
       }

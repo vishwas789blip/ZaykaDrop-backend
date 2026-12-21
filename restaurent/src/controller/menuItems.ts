@@ -26,8 +26,9 @@ export const addMenuItems = tryCatch(
     }
 
     const { name, description, price } = req.body;
-    if (!name || !price) {
-      return res.status(400).json({ message: "Name and price are required" });
+    const parsedPrice = Number(price);
+    if (!name || price === undefined || !Number.isFinite(parsedPrice) || parsedPrice < 0) {
+      return res.status(400).json({ message: "Valid name and non-negative price are required" });
     }
 
     const file = req.file;
@@ -45,7 +46,7 @@ export const addMenuItems = tryCatch(
       const { data } = await axios.post(
         `${process.env.UTILS_SERVICE}/api/upload`,
         {
-          buffer: file.buffer.toString("base64"),
+          buffer: fileBuffer.content,
           name: file.originalname,
           type: file.mimetype,
         },
@@ -66,7 +67,7 @@ export const addMenuItems = tryCatch(
     const item = await createMenuItem({
       name,
       description,
-      price: Number(price),
+      price: parsedPrice,
       restaurantId: restaurant._id,
       image: uploadResult.url,
       isAvailable: true,

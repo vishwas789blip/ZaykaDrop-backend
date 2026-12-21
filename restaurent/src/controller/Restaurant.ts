@@ -34,8 +34,15 @@ export const addRestaurant = tryCatch(
       return res.status(400).json({ message: "All fields are required" });
     }
 
-    if (!latitude || !longitude) {
-      return res.status(400).json({ message: "Coordinates are required" });
+    const parsedLat = Number(latitude);
+    const parsedLng = Number(longitude);
+    if (
+      latitude === undefined ||
+      longitude === undefined ||
+      !Number.isFinite(parsedLat) ||
+      !Number.isFinite(parsedLng)
+    ) {
+      return res.status(400).json({ message: "Valid coordinates are required" });
     }
 
     if (!/^\d{10}$/.test(phone)) {
@@ -57,7 +64,7 @@ export const addRestaurant = tryCatch(
       const { data } = await axios.post(
         `${process.env.UTILS_SERVICE}/api/upload`,
         {
-          buffer: file.buffer.toString("base64"),
+          buffer: fileBuffer.content,
           name: file.originalname,
           type: file.mimetype,
         },
@@ -201,16 +208,26 @@ export const updateRestaurant = tryCatch(
 export const getNearByRestaurant = tryCatch(async (req, res) => {
   const { latitude, longitude, radius = 5000, search = "" } = req.query;
 
-  if (!latitude || !longitude) {
+  const parsedLat = Number(latitude);
+  const parsedLng = Number(longitude);
+  const parsedRadius = Number(radius);
+  if (
+    latitude === undefined ||
+    longitude === undefined ||
+    latitude === "" ||
+    longitude === "" ||
+    !Number.isFinite(parsedLat) ||
+    !Number.isFinite(parsedLng)
+  ) {
     return res.status(400).json({
       message: "Latitude and longitude are required",
     });
   }
 
   const restaurants = await findNearbyRestaurants(
-    Number(latitude),
-    Number(longitude),
-    Number(radius),
+    parsedLat,
+    parsedLng,
+    Number.isFinite(parsedRadius) && parsedRadius > 0 ? parsedRadius : 5000,
     typeof search === "string" ? search.trim() : ""
   );
 

@@ -13,7 +13,7 @@ type Role = typeof allowedRoles[number];
 // ---------- Helper: sign JWT ----------
 const generateToken = (user: any) => {
   return jwt.sign(
-    { user: { _id: user._id, email: user.email, role: user.role } },
+    { user: { _id: user._id, name: user.name, email: user.email, role: user.role } },
     process.env.JWT_SECRET as string,
     { expiresIn: "7d" }
   );
@@ -38,7 +38,13 @@ export const RegisterUser = tryCatch(async (req: Request, res: Response) => {
     return res.status(400).json({ message: "Name, email and password are required" });
   }
 
-  const normalizedEmail = email.trim().toLowerCase();
+  const normalizedEmail = String(email).trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    return res.status(400).json({ message: "Please provide a valid email address" });
+  }
+  if (String(password).length < 6) {
+    return res.status(400).json({ message: "Password must be at least 6 characters" });
+  }
 
   const existingUser = await User.findOne({ email: normalizedEmail });
   if (existingUser) {
@@ -113,7 +119,6 @@ export const GoogleAuth = tryCatch(async (req: Request, res: Response) => {
   }
 
   const googleRes = await oauth2client.getToken(code);
-  oauth2client.setCredentials(googleRes.tokens);
 
   const userRes = await axios.get(
     "https://www.googleapis.com/oauth2/v2/userinfo",
@@ -125,6 +130,9 @@ export const GoogleAuth = tryCatch(async (req: Request, res: Response) => {
   );
 
   const { email, name, picture } = userRes.data;
+  if (!email || typeof email !== "string") {
+    return res.status(400).json({ message: "Google account did not provide an email" });
+  }
   const normalizedEmail = email.trim().toLowerCase();
 
   let user = await User.findOne({ email: normalizedEmail });

@@ -5,7 +5,8 @@ const router = express.Router();
 
 router.post("/upload", async (req, res) => {
   // Only allow calls from internal services (restaurant, rider)
-  if (req.headers["x-internal-key"] !== process.env.INTERNAL_SERVICE_KEY) {
+  const internalKey = process.env.INTERNAL_SERVICE_KEY;
+  if (!internalKey || req.headers["x-internal-key"] !== internalKey) {
     res.status(403).json({ error: "Forbidden" });
     return;
   }
@@ -13,13 +14,13 @@ router.post("/upload", async (req, res) => {
   try {
     const { buffer, name } = req.body;
 
-    if (!buffer) {
+    if (!buffer || typeof buffer !== "string") {
       res.status(400).json({ error: "No file buffer provided" });
       return;
     }
 
     const result = await cloudinary.v2.uploader.upload(buffer, {
-      public_id: name,
+      ...(name && typeof name === "string" ? { public_id: name } : {}),
       resource_type: "auto",
     });
 
