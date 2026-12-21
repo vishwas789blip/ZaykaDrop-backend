@@ -45,7 +45,7 @@ const startServer = async () => {
     await connectDB();
     console.log("PostgreSQL connected");
 
-    await connectRabbitMQ();
+    await connectRabbitMQ(startOrderReadyConsumer);
     console.log("RabbitMQ connected");
 
     await startOrderReadyConsumer();
