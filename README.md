@@ -1,4 +1,4 @@
-git remote add origin main https://github.com/vishwas789blip/ZaykaDrop-backend# 🍔 ZaykaDrop
+# 🍔 ZaykaDrop
 
 > A modern, scalable, event-driven microservices food delivery platform powered by **Node.js**, **TypeScript**, **PostgreSQL**, **MongoDB**, **RabbitMQ**, **Socket.IO**, and **React**.
 
@@ -11,20 +11,18 @@ ZaykaDrop is built on a distributed microservices architecture designed for high
 ```mermaid
 flowchart TD
     Client["Client / Browser (React 19 + Vite SPA)"]
-    Gateway["Nginx Reverse Proxy & API Gateway (Port 80/443)"]
-
-    Client --> Gateway
 
     subgraph "Docker Microservices Network (zaykadrop-net)"
-        Gateway -->|/| Frontend["Frontend Container (Nginx Alpine)"]
-        Gateway -->|/api/auth| Auth["Auth Service (:5000)"]
-        Gateway -->|/api/restaurant| Rest["Restaurant Service (:5001)"]
-        Gateway -->|/api/menu| Rest
-        Gateway -->|/api/cart| Rest
-        Gateway -->|/api/order| Rest
-        Gateway -->|/api/rider| Rider["Rider Service (:5002)"]
-        Gateway -->|/api/upload| Utils["Utils Service (:5003)"]
-        Gateway -->|/socket.io| Realtime["Realtime Service (:5004)"]
+        Client --> Frontend["Frontend Container (Node.js :80)"]
+        Client -->|/api/auth| Auth["Auth Service (:5000)"]
+        Client -->|/api/restaurant| Rest["Restaurant Service (:5001)"]
+        Client -->|/api/menu| Rest
+        Client -->|/api/cart| Rest
+        Client -->|/api/order| Rest
+        Client -->|/api/rider| Rider["Rider Service (:5002)"]
+        Client -->|/socket.io| Realtime["Realtime Service (:5004)"]
+        Rest -->|x-internal-key| Utils["Utils Service (:5003)"]
+        Rider -->|x-internal-key| Utils
     end
 
     subgraph "Databases & Message Queues"
@@ -45,7 +43,7 @@ flowchart TD
 
 | Service | Port | Database / Storage | Responsibilities |
 |---|---|---|---|
-| **`frontend`** | `5173` (dev) / `80` (prod) | Static (Nginx) | Responsive React UI, Leaflet live maps, role-based dashboards (Customer, Seller, Rider). |
+| **`frontend`** | `5173` (dev) / `80` (prod) | Static (Node.js) | Responsive React UI, Leaflet live maps, role-based dashboards (Customer, Seller, Rider). |
 | **`auth`** | `5000` | MongoDB Atlas | Google OAuth2, email authentication, role management (`customer`, `seller`, `rider`), JWT issuance. |
 | **`restaurent`** | `5001` | PostgreSQL (`pg`) | Restaurants, menus, cart management, address book, ACID order checkout, Haversine geospatial search. |
 | **`rider`** | `5002` | PostgreSQL (`pg`) | Rider profiles, live GPS coordinates, order broadcast consumption, atomic order claiming, earnings. |
@@ -61,7 +59,7 @@ flowchart TD
 - **Atomic Order Assignment:** When a rider accepts an order, PostgreSQL executes a conditional atomic update (`WHERE rider_id IS NULL`) to eliminate race conditions between multiple competing riders.
 - **Event-Driven Dispatch:** RabbitMQ decouples restaurant order preparation from rider dispatching.
 - **Live Order & GPS Tracking:** Customers and restaurants receive real-time location and status telemetry over WebSockets.
-- **Zero-CORS Production Setup:** Root Nginx reverse proxy routes all microservices on a single unified domain.
+- **Configurable CORS:** Each backend service reads allowed origins from `CLIENT_URL`.
 
 ---
 
@@ -160,7 +158,7 @@ cp .env.production.example .env.production
 # 2. Fill in your secrets (Neon PostgreSQL, Mongo Atlas, RabbitMQ, Cloudinary)
 nano .env.production
 
-# 3. Build and launch all services with Nginx Reverse Proxy
+# 3. Build and launch all services
 docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
 ```
 
