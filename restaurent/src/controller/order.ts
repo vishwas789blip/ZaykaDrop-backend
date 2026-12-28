@@ -3,124 +3,78 @@ import tryCatch from "../middleware/tryCatch.js";
 import { AuthenticatedRequest } from "../middleware/isAuth.js";
 import { publishEvent } from "../config/order.publisher.js";
 import { findAddressByIdAndUser } from "../models/address.js";
-import { findPopulatedCartByUser } from "../models/cart.js";
 import { findRestaurantById } from "../models/Restaurant.js";
 import {
   assignRiderAtomic,
-  createOrderAndClearCart,
+  computeRiderAmount,
+  createOrderFromCartAtomic,
+  findConfirmedOrdersByUser,
   findCurrentOrdersForRider,
   findOrderById,
   findOrdersByRestaurant,
-  findPaidOrdersByUser,
   findRiderOrderHistory,
   markOrderPaidAtomic,
-  updateOrderStatusById,
+  OrderStatus,
+  PaymentMethod,
+  updateOrderStatusForRiderAtomic,
+  updateOrderStatusTransition,
 } from "../models/order.js";
+
+const http = axios.create({ timeout: 5000 });
+
+const ALLOWED_PAYMENT_METHODS: PaymentMethod[] = ["COD", "Razorpay", "Stripe"];
+const ALLOWED_ORDER_STATUSES: ReadonlyArray<OrderStatus> = [
+  "placed",
+  "accepted",
+  "preparing",
+  "ready_for_rider",
+  "rider_assigned",
+  "picked_up",
+  "delivered",
+  "cancelled",
+];
+
+const SELLER_TRANSITIONS: Record<string, OrderStatus> = {
+  accepted: "placed",
+  preparing: "accepted",
+  ready_for_rider: "preparing",
+};
+
+const emitRealtime = (event: string, room: string, payload: unknown) =>
+  http.post(
+    `${process.env.REALTIME_SERVICE}/api/v1/internal/emit`,
+    { event, room, payload },
+    { headers: { "x-internal-key": process.env.INTERNAL_SERVICE_KEY || "" } }
+  );
 
 // POST /new
 export const createOrder = tryCatch(async (req: AuthenticatedRequest, res) => {
   const user = req.user;
-
   if (!user) {
     return res.status(401).json({ message: "Please login" });
   }
 
-  const { addressId, distance, paymentMethod } = req.body;
-
-  if (!addressId) {
-    return res.status(400).json({ message: "Address is required" });
+  if (!req.body || typeof req.body !== "object") {
+    return res.status(400).json({ message: "Request body is required" });
   }
 
-  if (typeof distance !== "number" || !Number.isFinite(distance) || distance <= 0) {
-    return res.status(400).json({ message: "Valid distance is required" });
+  const { addressId, paymentMethod } = req.body;
+
+  if (typeof addressId !== "string" || !addressId.trim()) {
+    return res.status(400).json({ message: "Valid addressId is required" });
   }
 
-  const ALLOWED_PAYMENT_METHODS = ["COD", "Razorpay", "Stripe"];
-  if (!paymentMethod || !ALLOWED_PAYMENT_METHODS.includes(paymentMethod)) {
+  if (typeof paymentMethod !== "string" || !ALLOWED_PAYMENT_METHODS.includes(paymentMethod as PaymentMethod)) {
     return res.status(400).json({ message: "Valid payment method is required" });
   }
 
   const address = await findAddressByIdAndUser(addressId, user._id.toString());
-
   if (!address) {
     return res.status(404).json({ message: "Address not found" });
   }
 
-  const cartItems = await findPopulatedCartByUser(user._id.toString());
-
-  if (cartItems.length === 0) {
-    return res.status(400).json({ message: "Cart is empty" });
-  }
-
-  const firstCartItem = cartItems[0];
-
-  if (!firstCartItem || !firstCartItem.restaurantId) {
-    return res.status(400).json({ message: "Invalid cart data" });
-  }
-
-  const cartRestaurantId = firstCartItem.restaurantId._id;
-
-  // Enforce single-restaurant cart integrity at order time too
-  const allSameRestaurant = cartItems.every(
-    (cart) => cart.restaurantId._id === cartRestaurantId
-  );
-
-  if (!allSameRestaurant) {
-    return res
-      .status(400)
-      .json({ message: "Cart contains items from multiple restaurants" });
-  }
-
-  const restaurant = await findRestaurantById(cartRestaurantId);
-
-  if (!restaurant) {
-    return res.status(404).json({ message: "Restaurant not found" });
-  }
-
-  if (!restaurant.isOpen) {
-    return res.status(400).json({ message: "Sorry, restaurant is closed" });
-  }
-
-  let subtotal = 0;
-
-  const orderItems = cartItems.map((cart) => {
-    const item = cart.itemId;
-    if (!item) {
-      throw new Error("Invalid cart item");
-    }
-
-    const itemTotal = item.price * cart.quantity;
-    subtotal += itemTotal;
-
-    return {
-      itemId: item._id,
-      name: item.name,
-      price: item.price,
-      quantity: cart.quantity,
-    };
-  });
-
-  const deliveryFee = subtotal < 250 ? 49 : 0;
-  const platformFee = 7;
-  const totalAmount = subtotal + deliveryFee + platformFee;
-  const riderAmount = Math.max(45, Math.ceil(Number(distance) || 3) * 18);
-
-  const expiredAt =
-    paymentMethod !== "COD"
-      ? new Date(Date.now() + 10 * 60 * 1000)
-      : undefined;
-
-  const order = await createOrderAndClearCart({
+  const result = await createOrderFromCartAtomic({
     userId: user._id.toString(),
-    restaurantId: restaurant._id,
-    restaurantName: restaurant.name,
-    distance,
-    riderAmount,
-    items: orderItems,
-    subtotal,
-    deliveryFee,
-    platformFee,
-    totalAmount,
     addressId: address._id,
     deliveryAddress: {
       formattedAddress: address.formattedAddress,
@@ -128,63 +82,58 @@ export const createOrder = tryCatch(async (req: AuthenticatedRequest, res) => {
       latitude: address.location.coordinates[1],
       longitude: address.location.coordinates[0],
     },
-    pickupAddress: {
-      formattedAddress: restaurant.autoLocation.formattedAddress || restaurant.name,
-      latitude: restaurant.autoLocation.coordinates[1] || 0,
-      longitude: restaurant.autoLocation.coordinates[0] || 0,
-    },
-    paymentMethod,
-    paymentStatus: paymentMethod === "COD" ? "paid" : "pending",
-    status: "placed",
-    ...(expiredAt && { expiredAt }),
+    paymentMethod: paymentMethod as PaymentMethod,
   });
 
-  // Realtime notify — do NOT let this fail the whole request.
-  // Order + cart are already committed at this point.
-  try {
-    await axios.post(
-      `${process.env.REALTIME_SERVICE}/api/v1/internal/emit`,
-      {
-        event: "order:new",
-        room: `restaurant:${restaurant._id}`,
-        payload: order,
-      },
-      {
-        headers: {
-          "x-internal-key": process.env.INTERNAL_SERVICE_KEY,
-        },
-      }
-    );
-  } catch (error) {
-    console.error("Failed to emit realtime new order event:", error);
+  if (result.status === "empty_cart") {
+    return res.status(400).json({ message: "Cart is empty" });
+  }
+  if (result.status === "multi_restaurant") {
+    return res.status(400).json({ message: "Cart contains items from multiple restaurants" });
+  }
+  if (result.status === "restaurant_not_found") {
+    return res.status(404).json({ message: "Restaurant not found" });
+  }
+  if (result.status === "restaurant_unverified") {
+    return res.status(400).json({ message: "Restaurant is not verified yet" });
+  }
+  if (result.status === "restaurant_closed") {
+    return res.status(400).json({ message: "Sorry, restaurant is closed" });
+  }
+  if (result.status === "item_unavailable") {
+    return res.status(400).json({ message: `"${result.itemName}" is currently unavailable` });
+  }
+
+  const order = result.order;
+
+  // Notify restaurant immediately only for confirmed COD orders;
+  // online orders emit order:new after payment succeeds in markOrderPaid.
+  if (order.paymentMethod === "COD") {
+    try {
+      await emitRealtime("order:new", `restaurant:${order.restaurantId}`, order);
+    } catch (error) {
+      console.error("Failed to emit realtime new order event:", error);
+    }
   }
 
   return res.status(201).json({
-    message: "Order place ho gaya!",
+    message: "Order placed successfully!",
     orderId: order._id,
-    amount: totalAmount,
+    amount: order.totalAmount,
   });
 });
 
-// FETCH FOR PAYMENT
-export const fetchOrderForPayment = tryCatch(async (req: AuthenticatedRequest, res) => {
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-  if (!internalKey || req.headers["x-internal-key"] !== internalKey) {
-    return res.status(403).json({ message: "Forbidden" });
-  }
-
+// FETCH FOR PAYMENT (internal)
+export const fetchOrderForPayment = tryCatch(async (req, res) => {
   const id = req.params.id as string;
-
   if (!id) {
     return res.status(400).json({ message: "Order ID required" });
   }
 
   const order = await findOrderById(id);
-
   if (!order) {
     return res.status(404).json({ message: "Order not found" });
   }
-
   if (order.paymentStatus === "paid") {
     return res.status(400).json({ message: "Order already paid" });
   }
@@ -201,34 +150,41 @@ export const fetchOrderForPayment = tryCatch(async (req: AuthenticatedRequest, r
 export const fetchRestaurantOrders = tryCatch(
   async (req: AuthenticatedRequest, res) => {
     const user = req.user;
-
     if (!user) {
       return res.status(401).json({ message: "Unauthorized" });
     }
 
     const restaurantId = req.params.restaurantId as string;
-
     if (!restaurantId) {
       return res.status(400).json({ message: "Restaurant id is required" });
     }
 
     const restaurant = await findRestaurantById(restaurantId);
-
     if (!restaurant) {
       return res.status(404).json({ message: "Restaurant not found" });
     }
 
     if (restaurant.ownerId.toString() !== user._id.toString()) {
-      return res.status(401).json({ message: "Unauthorized" });
+      return res.status(403).json({ message: "Forbidden" });
     }
 
     const { status, limit: limitParam } = req.query;
     const parsedLimit = limitParam ? Number(limitParam) : 0;
-    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.floor(parsedLimit) : 0;
-    const statuses =
-      status && typeof status === "string"
-        ? status.split(",").map((s) => s.trim())
-        : undefined;
+    const limit =
+      Number.isFinite(parsedLimit) && parsedLimit > 0
+        ? Math.min(Math.floor(parsedLimit), 100)
+        : 0;
+
+    let statuses: string[] | undefined;
+    if (status && typeof status === "string") {
+      statuses = status
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => ALLOWED_ORDER_STATUSES.includes(s as OrderStatus));
+      if (statuses.length === 0) {
+        return res.status(400).json({ message: "Invalid status filter" });
+      }
+    }
 
     const orders = await findOrdersByRestaurant(restaurantId, statuses, limit);
 
@@ -240,20 +196,22 @@ export const fetchRestaurantOrders = tryCatch(
   }
 );
 
-const ALLOWED_STATUSES = ["accepted", "preparing", "ready_for_rider"] as const;
-
 export const updateOrderStatus = tryCatch(
   async (req: AuthenticatedRequest, res) => {
     const user = req.user;
-
     if (!user) {
       return res.status(401).json({ message: "Unauthorized" });
     }
 
     const orderId = req.params.orderId as string;
+    if (!req.body || typeof req.body !== "object") {
+      return res.status(400).json({ message: "Request body is required" });
+    }
     const { status } = req.body;
 
-    if (!ALLOWED_STATUSES.includes(status)) {
+    const expectedCurrent =
+      typeof status === "string" ? SELLER_TRANSITIONS[status] : undefined;
+    if (!expectedCurrent) {
       return res.status(400).json({ message: "Invalid order status" });
     }
 
@@ -262,7 +220,7 @@ export const updateOrderStatus = tryCatch(
       return res.status(404).json({ message: "Order not found" });
     }
 
-    if (order.paymentStatus !== "paid") {
+    if (order.paymentMethod !== "COD" && order.paymentStatus !== "paid") {
       return res.status(400).json({ message: "Order is not paid yet" });
     }
 
@@ -273,42 +231,33 @@ export const updateOrderStatus = tryCatch(
 
     if (restaurant.ownerId.toString() !== user._id.toString()) {
       return res
-        .status(401)
+        .status(403)
         .json({ message: "You are not allowed to update this order" });
     }
 
-    const updatedOrder = await updateOrderStatusById(order._id, status);
+    const updatedOrder = await updateOrderStatusTransition(
+      order._id,
+      expectedCurrent,
+      status as OrderStatus
+    );
     if (!updatedOrder) {
-      return res.status(404).json({ message: "Order not found" });
+      return res.status(409).json({
+        message: `Cannot transition order from '${order.status}' to '${status}'`,
+      });
     }
 
-    // Realtime notify — failure should not block the response
     try {
-      await axios.post(
-        `${process.env.REALTIME_SERVICE}/api/v1/internal/emit`,
-        {
-          event: "order_status_updated",
-          room: `user:${updatedOrder.userId}`,
-          payload: {
-            orderId: updatedOrder._id,
-            status: updatedOrder.status,
-          },
-        },
-        {
-          headers: {
-            "x-internal-key": process.env.INTERNAL_SERVICE_KEY,
-          },
-        }
-      );
+      await emitRealtime("order_status_updated", `user:${updatedOrder.userId}`, {
+        orderId: updatedOrder._id,
+        status: updatedOrder.status,
+      });
     } catch (error) {
       console.error("Failed to emit realtime order status update:", error);
     }
 
     if (status === "ready_for_rider") {
       try {
-        console.log("Publishing order to RabbitMQ for rider assignment", updatedOrder._id);
-
-        await publishEvent(
+        publishEvent(
           process.env.ORDER_READY_QUEUE || "order_ready_queue",
           "order_ready_for_rider",
           {
@@ -324,13 +273,9 @@ export const updateOrderStatus = tryCatch(
               restaurant.autoLocation.formattedAddress,
             dropAddress: updatedOrder.deliveryAddress?.formattedAddress,
             distance: updatedOrder.distance,
-            riderAmount:
-              updatedOrder.riderAmount ||
-              Math.max(45, Math.ceil(Number(updatedOrder.distance) || 3) * 18),
+            riderAmount: computeRiderAmount(updatedOrder.distance, updatedOrder.riderAmount),
           }
         );
-
-        console.log("Event published to RabbitMQ for rider assignment", updatedOrder._id);
       } catch (error) {
         console.error("Failed to publish order_ready_for_rider event:", error);
       }
@@ -345,7 +290,7 @@ export const getMyOrders = tryCatch(async (req: AuthenticatedRequest, res) => {
     return res.status(401).json({ message: "Unauthorized" });
   }
 
-  const orders = await findPaidOrdersByUser(req.user._id.toString());
+  const orders = await findConfirmedOrdersByUser(req.user._id.toString());
   return res.json({ orders });
 });
 
@@ -355,37 +300,50 @@ export const fetchSingleOrder = tryCatch(async (req: AuthenticatedRequest, res) 
   }
 
   const order = await findOrderById(req.params.id as string);
-
   if (!order) {
     return res.status(404).json({ message: "Order not found" });
   }
 
   if (order.userId.toString() !== req.user._id.toString()) {
-    return res.status(401).json({ message: "Unauthorized" });
+    return res.status(403).json({ message: "Forbidden" });
   }
 
   return res.json({ order });
 });
 
 export const assignRiderToOrder = tryCatch(async (req, res) => {
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-  if (!internalKey || req.headers["x-internal-key"] !== internalKey) {
-    return res.status(403).json({ message: "Forbidden" });
+  if (!req.body || typeof req.body !== "object") {
+    return res.status(400).json({ message: "Request body is required" });
   }
 
   const { orderId, riderId, riderPhone, ridername, riderLocation } = req.body;
 
-  if (!orderId || !riderId) {
+  if (typeof orderId !== "string" || !orderId || typeof riderId !== "string" || !riderId) {
     return res.status(400).json({ message: "orderId and riderId are required" });
   }
 
-  // Atomic update: only succeeds if rider_id IS NULL (prevents race condition)
+  let validatedLocation: { latitude: number; longitude: number } | undefined;
+  if (riderLocation && typeof riderLocation === "object") {
+    const lat = Number(riderLocation.latitude);
+    const lng = Number(riderLocation.longitude);
+    if (
+      Number.isFinite(lat) &&
+      Number.isFinite(lng) &&
+      lat >= -90 &&
+      lat <= 90 &&
+      lng >= -180 &&
+      lng <= 180
+    ) {
+      validatedLocation = { latitude: lat, longitude: lng };
+    }
+  }
+
   const orderUpdate = await assignRiderAtomic({
     orderId,
     riderId,
     riderPhone,
-    riderName: ridername,
-    riderLocation,
+    riderName: typeof ridername === "string" ? ridername : null,
+    riderLocation: validatedLocation,
   });
 
   if (!orderUpdate) {
@@ -394,93 +352,35 @@ export const assignRiderToOrder = tryCatch(async (req, res) => {
     });
   }
 
-  // Notify customer in real-time — non-blocking
-  try {
-    const customerPayload = {
-      orderId: orderUpdate._id,
-      status: "rider_assigned",
-      riderId: orderUpdate.riderId,
-      riderName: orderUpdate.riderName,
-      riderPhone: orderUpdate.riderPhone,
-      riderLocation: orderUpdate.riderLocation,
-      order: orderUpdate,
-    };
+  const customerPayload = {
+    orderId: orderUpdate._id,
+    status: "rider_assigned",
+    riderId: orderUpdate.riderId,
+    riderName: orderUpdate.riderName,
+    riderPhone: orderUpdate.riderPhone,
+    riderLocation: orderUpdate.riderLocation,
+    order: orderUpdate,
+  };
 
-    await axios.post(
-      `${process.env.REALTIME_SERVICE}/api/v1/internal/emit`,
-      {
-        event: "order_status_updated",
-        room: `user:${orderUpdate.userId}`,
-        payload: customerPayload,
-      },
-      {
-        headers: {
-          "x-internal-key": process.env.INTERNAL_SERVICE_KEY,
-        },
-      }
-    );
+  const restaurantPayload = {
+    orderId: orderUpdate._id,
+    status: "rider_assigned",
+    riderId: orderUpdate.riderId,
+    riderName: orderUpdate.riderName,
+    riderPhone: orderUpdate.riderPhone,
+    order: orderUpdate,
+  };
 
-    await axios
-      .post(
-        `${process.env.REALTIME_SERVICE}/api/v1/internal/emit`,
-        {
-          event: "order_status_updated",
-          room: `order_${orderUpdate._id}`,
-          payload: customerPayload,
-        },
-        {
-          headers: {
-            "x-internal-key": process.env.INTERNAL_SERVICE_KEY,
-          },
-        }
-      )
-      .catch(() => {});
+  const emits = [
+    emitRealtime("order_status_updated", `user:${orderUpdate.userId}`, customerPayload),
+    emitRealtime("order_status_updated", `restaurant:${orderUpdate.restaurantId}`, restaurantPayload),
+  ];
 
-    const restaurantPayload = {
-      orderId: orderUpdate._id,
-      status: "rider_assigned",
-      riderId: orderUpdate.riderId,
-      riderName: orderUpdate.riderName,
-      riderPhone: orderUpdate.riderPhone,
-      order: orderUpdate,
-    };
-
-    await axios
-      .post(
-        `${process.env.REALTIME_SERVICE}/api/v1/internal/emit`,
-        {
-          event: "order_status_updated",
-          room: `restaurant:${orderUpdate.restaurantId}`,
-          payload: restaurantPayload,
-        },
-        {
-          headers: {
-            "x-internal-key": process.env.INTERNAL_SERVICE_KEY,
-          },
-        }
-      )
-      .catch(() => {});
-
-    const restaurantDoc = await findRestaurantById(orderUpdate.restaurantId);
-    if (restaurantDoc?.ownerId) {
-      await axios
-        .post(
-          `${process.env.REALTIME_SERVICE}/api/v1/internal/emit`,
-          {
-            event: "order_status_updated",
-            room: `user:${restaurantDoc.ownerId}`,
-            payload: restaurantPayload,
-          },
-          {
-            headers: {
-              "x-internal-key": process.env.INTERNAL_SERVICE_KEY,
-            },
-          }
-        )
-        .catch(() => {});
+  const results = await Promise.allSettled(emits);
+  for (const r of results) {
+    if (r.status === "rejected") {
+      console.error("Failed to emit rider_assigned realtime event:", r.reason?.message || r.reason);
     }
-  } catch (error) {
-    console.error("Failed to emit rider_assigned realtime event:", error);
   }
 
   return res.status(200).json({
@@ -491,196 +391,107 @@ export const assignRiderToOrder = tryCatch(async (req, res) => {
 });
 
 export const getCurrentOrdersForRider = tryCatch(async (req, res) => {
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-  if (!internalKey || req.headers["x-internal-key"] !== internalKey) {
-    return res.status(403).json({ message: "Forbidden" });
-  }
-
   const { riderId } = req.query;
-
-  if (!riderId) {
-    return res.status(400).json({
-      message: "Rider ID is required",
-    });
+  if (typeof riderId !== "string" || !riderId.trim()) {
+    return res.status(400).json({ message: "Rider ID is required" });
   }
 
-  const rawOrders = await findCurrentOrdersForRider(riderId.toString());
-
+  const rawOrders = await findCurrentOrdersForRider(riderId);
   const orders = rawOrders.map((doc) => ({
     ...doc,
-    riderAmount:
-      doc.riderAmount && doc.riderAmount > 0
-        ? doc.riderAmount
-        : Math.max(45, Math.ceil(doc.distance || 3) * 18),
+    riderAmount: computeRiderAmount(doc.distance, doc.riderAmount),
   }));
 
   return res.status(200).json({ orders });
 });
 
 export const getRiderOrderHistory = tryCatch(async (req, res) => {
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-  if (!internalKey || req.headers["x-internal-key"] !== internalKey) {
-    return res.status(403).json({ message: "Forbidden" });
-  }
-
   const { riderId } = req.query;
-
-  if (!riderId) {
-    return res.status(400).json({
-      message: "Rider ID is required",
-    });
+  if (typeof riderId !== "string" || !riderId.trim()) {
+    return res.status(400).json({ message: "Rider ID is required" });
   }
 
-  const rawOrders = await findRiderOrderHistory(riderId.toString());
-
+  const rawOrders = await findRiderOrderHistory(riderId);
   const orders = rawOrders.map((doc) => ({
     ...doc,
-    riderAmount:
-      doc.riderAmount && doc.riderAmount > 0
-        ? doc.riderAmount
-        : Math.max(45, Math.ceil(doc.distance || 3) * 18),
+    riderAmount: computeRiderAmount(doc.distance, doc.riderAmount),
   }));
 
   return res.status(200).json({ orders });
 });
 
 export const updateOrderStatusRider = tryCatch(async (req, res) => {
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-  if (!internalKey || req.headers["x-internal-key"] !== internalKey) {
-    return res.status(403).json({
-      message: "Forbidden",
-    });
+  if (!req.body || typeof req.body !== "object") {
+    return res.status(400).json({ message: "Request body is required" });
   }
 
-  const { orderId, riderId } = req.body;
-
-  if (!orderId) {
-    return res.status(400).json({ message: "Order ID is required" });
+  const { orderId, riderId, status: requestedStatus } = req.body;
+  if (typeof orderId !== "string" || !orderId || typeof riderId !== "string" || !riderId) {
+    return res.status(400).json({ message: "orderId and riderId are required" });
   }
 
   const order = await findOrderById(orderId);
-
   if (!order) {
-    return res.status(404).json({
-      message: "Order not found",
+    return res.status(404).json({ message: "Order not found" });
+  }
+
+  if (!order.riderId || order.riderId !== riderId) {
+    return res.status(403).json({ message: "Forbidden: This order is not assigned to you" });
+  }
+
+  let expectedStatus: "rider_assigned" | "picked_up";
+  let nextStatus: "picked_up" | "delivered";
+
+  if (requestedStatus === "picked_up" || (!requestedStatus && order.status === "rider_assigned")) {
+    expectedStatus = "rider_assigned";
+    nextStatus = "picked_up";
+  } else if (requestedStatus === "delivered" || (!requestedStatus && order.status === "picked_up")) {
+    expectedStatus = "picked_up";
+    nextStatus = "delivered";
+  } else {
+    return res.status(400).json({
+      message: `Cannot update order from status '${order.status}'`,
     });
   }
 
-  if (!order.riderId || !riderId || order.riderId !== riderId) {
-    return res.status(403).json({
-      message: "Forbidden: This order is not assigned to you",
+  const updatedOrder = await updateOrderStatusForRiderAtomic(
+    order._id,
+    riderId,
+    expectedStatus,
+    nextStatus
+  );
+
+  if (!updatedOrder) {
+    return res.status(409).json({
+      message: `Cannot update order from status '${order.status}' to '${nextStatus}'`,
     });
   }
 
-  // Rider reached restaurant & picked up order
-  if (order.status === "rider_assigned") {
-    const updatedOrder = await updateOrderStatusById(order._id, "picked_up");
-    if (!updatedOrder) {
-      return res.status(404).json({ message: "Order not found" });
-    }
-
+  if (nextStatus === "delivered" && updatedOrder.riderId) {
     try {
-      await axios.post(
-        `${process.env.REALTIME_SERVICE}/api/v1/internal/emit`,
-        {
-          event: "order_status_updated",
-          room: `restaurant:${updatedOrder.restaurantId}`,
-          payload: updatedOrder,
-        },
-        {
-          headers: {
-            "x-internal-key": process.env.INTERNAL_SERVICE_KEY,
-          },
-        }
-      );
-
-      await axios.post(
-        `${process.env.REALTIME_SERVICE}/api/v1/internal/emit`,
-        {
-          event: "order_status_updated",
-          room: `user:${updatedOrder.userId}`,
-          payload: {
-            orderId: updatedOrder._id,
-            status: "picked_up",
-          },
-        },
-        {
-          headers: {
-            "x-internal-key": process.env.INTERNAL_SERVICE_KEY,
-          },
-        }
+      await http.put(
+        `${process.env.RIDER_SERVICE}/api/rider/set-available`,
+        { riderId: updatedOrder.riderId },
+        { headers: { "x-internal-key": process.env.INTERNAL_SERVICE_KEY || "" } }
       );
     } catch (err) {
-      console.error("Realtime notification failed:", err);
+      console.error("Failed to restore rider availability:", err);
     }
 
-    return res.status(200).json({
-      success: true,
-      message: "Order picked up successfully",
-      order: updatedOrder,
-    });
-  }
-
-  // Rider delivered order
-  if (order.status === "picked_up") {
-    const updatedOrder = await updateOrderStatusById(order._id, "delivered");
-    if (!updatedOrder) {
-      return res.status(404).json({ message: "Order not found" });
-    }
-
-    // Re-enable rider availability via internal call to rider service
-    if (updatedOrder.riderId) {
-      try {
-        await axios.put(
-          `${process.env.RIDER_SERVICE}/api/rider/set-available`,
-          { riderId: updatedOrder.riderId },
-          {
-            headers: {
-              "x-internal-key": process.env.INTERNAL_SERVICE_KEY,
-            },
-          }
-        );
-      } catch (err) {
-        console.error("Failed to restore rider availability:", err);
+    const emitResults = await Promise.allSettled([
+      emitRealtime("order:delivered", `restaurant:${updatedOrder.restaurantId}`, {
+        orderId: updatedOrder._id,
+        status: "delivered",
+      }),
+      emitRealtime("order_status_updated", `user:${updatedOrder.userId}`, {
+        orderId: updatedOrder._id,
+        status: "delivered",
+      }),
+    ]);
+    for (const r of emitResults) {
+      if (r.status === "rejected") {
+        console.error("Realtime notification failed:", r.reason?.message || r.reason);
       }
-    }
-
-    try {
-      await axios.post(
-        `${process.env.REALTIME_SERVICE}/api/v1/internal/emit`,
-        {
-          event: "order:delivered",
-          room: `restaurant:${updatedOrder.restaurantId}`,
-          payload: {
-            orderId: updatedOrder._id,
-            status: "delivered",
-          },
-        },
-        {
-          headers: {
-            "x-internal-key": process.env.INTERNAL_SERVICE_KEY,
-          },
-        }
-      );
-
-      await axios.post(
-        `${process.env.REALTIME_SERVICE}/api/v1/internal/emit`,
-        {
-          event: "order_status_updated",
-          room: `user:${updatedOrder.userId}`,
-          payload: {
-            orderId: updatedOrder._id,
-            status: "delivered",
-          },
-        },
-        {
-          headers: {
-            "x-internal-key": process.env.INTERNAL_SERVICE_KEY,
-          },
-        }
-      );
-    } catch (err) {
-      console.error("Realtime notification failed:", err);
     }
 
     return res.status(200).json({
@@ -690,27 +501,44 @@ export const updateOrderStatusRider = tryCatch(async (req, res) => {
     });
   }
 
-  return res.status(400).json({
-    message: `Cannot update order from status '${order.status}'`,
+  const emitResults = await Promise.allSettled([
+    emitRealtime("order_status_updated", `restaurant:${updatedOrder.restaurantId}`, updatedOrder),
+    emitRealtime("order_status_updated", `user:${updatedOrder.userId}`, {
+      orderId: updatedOrder._id,
+      status: "picked_up",
+    }),
+  ]);
+  for (const r of emitResults) {
+    if (r.status === "rejected") {
+      console.error("Realtime notification failed:", r.reason?.message || r.reason);
+    }
+  }
+
+  return res.status(200).json({
+    success: true,
+    message: "Order picked up successfully",
+    order: updatedOrder,
   });
 });
 
 export const markOrderPaid = tryCatch(async (req, res) => {
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-  if (!internalKey || req.headers["x-internal-key"] !== internalKey) {
-    return res.status(403).json({ message: "Forbidden" });
+  if (!req.body || typeof req.body !== "object") {
+    return res.status(400).json({ message: "Request body is required" });
   }
-
   const { orderId } = req.body;
-
-  if (!orderId) {
+  if (typeof orderId !== "string" || !orderId) {
     return res.status(400).json({ message: "orderId is required" });
   }
 
   const order = await markOrderPaidAtomic(orderId);
-
   if (!order) {
-    return res.status(404).json({ message: "Order not found or already paid" });
+    return res.status(404).json({ message: "Order not found, expired, or already paid" });
+  }
+
+  try {
+    await emitRealtime("order:new", `restaurant:${order.restaurantId}`, order);
+  } catch (error) {
+    console.error("Failed to emit realtime new order event after payment:", error);
   }
 
   return res.status(200).json({ message: "Order marked as paid", order });

@@ -1,8 +1,14 @@
 node_modules
-dist 
+dist
 Dockerfile
 .dockerignore
 .git
 .gitignore
 .env
+.env.*
+seed.js
 *.log
+*.tsbuildinfo
+coverage
+.vscode
+.idea

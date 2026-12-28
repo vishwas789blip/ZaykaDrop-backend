@@ -1,4 +1,4 @@
-import { getPool, isValidUUID } from "../config/db.js";
+import { getPool, isValidUUID, withTransaction } from "../config/db.js";
 import { IMenuItem } from "./MenuItems.js";
 import { IRestaurant } from "./Restaurant.js";
 
@@ -32,35 +32,34 @@ const mapCartRow = (row: any): ICart => ({
   updatedAt: row.updated_at,
 });
 
-export const findDifferentRestaurantInCart = async (
-  userId: string,
-  restaurantId: string
-): Promise<ICart | null> => {
-  const { rows } = await getPool().query(
-    `SELECT * FROM carts
-     WHERE user_id = $1 AND restaurant_id <> $2
-     LIMIT 1`,
-    [userId, restaurantId]
-  );
-  return rows[0] ? mapCartRow(rows[0]) : null;
-};
-
-export const upsertIncrementCartItem = async (
+export const addCartItemAtomic = async (
   userId: string,
   restaurantId: string,
   itemId: string
-): Promise<ICart> => {
-  const { rows } = await getPool().query(
-    `INSERT INTO carts (user_id, restaurant_id, item_id, quantity)
-     VALUES ($1, $2, $3, 1)
-     ON CONFLICT (user_id, restaurant_id, item_id)
-     DO UPDATE SET
-       quantity = carts.quantity + 1,
-       updated_at = NOW()
-     RETURNING *`,
-    [userId, restaurantId, itemId]
-  );
-  return mapCartRow(rows[0]);
+): Promise<{ status: "different_restaurant" } | { status: "ok"; cart: ICart }> => {
+  return withTransaction(async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [userId]);
+
+    const diff = await client.query(
+      `SELECT 1 FROM carts WHERE user_id = $1 AND restaurant_id <> $2 LIMIT 1`,
+      [userId, restaurantId]
+    );
+    if (diff.rows.length > 0) {
+      return { status: "different_restaurant" };
+    }
+
+    const { rows } = await client.query(
+      `INSERT INTO carts (user_id, restaurant_id, item_id, quantity)
+       VALUES ($1, $2, $3, 1)
+       ON CONFLICT (user_id, restaurant_id, item_id)
+       DO UPDATE SET
+         quantity = carts.quantity + 1,
+         updated_at = NOW()
+       RETURNING *`,
+      [userId, restaurantId, itemId]
+    );
+    return { status: "ok", cart: mapCartRow(rows[0]) };
+  });
 };
 
 export const findPopulatedCartByUser = async (
@@ -149,23 +148,26 @@ export const decrementOrDeleteCartItem = async (
   if (!isValidUUID(itemId)) return "not_found";
 
   const { rows } = await getPool().query(
-    `SELECT id, quantity FROM carts WHERE user_id = $1 AND item_id = $2 LIMIT 1`,
+    `WITH updated AS (
+       UPDATE carts
+       SET quantity = quantity - 1, updated_at = NOW()
+       WHERE user_id = $1 AND item_id = $2 AND quantity > 1
+       RETURNING 'decremented' AS action
+     ),
+     deleted AS (
+       DELETE FROM carts
+       WHERE user_id = $1 AND item_id = $2 AND quantity = 1
+         AND NOT EXISTS (SELECT 1 FROM updated)
+       RETURNING 'deleted' AS action
+     )
+     SELECT action FROM updated
+     UNION ALL
+     SELECT action FROM deleted
+     LIMIT 1`,
     [userId, itemId]
   );
 
-  const existing = rows[0];
-  if (!existing) return "not_found";
-
-  if (Number(existing.quantity) > 1) {
-    await getPool().query(
-      `UPDATE carts SET quantity = quantity - 1, updated_at = NOW() WHERE id = $1`,
-      [existing.id]
-    );
-    return "decremented";
-  }
-
-  await getPool().query(`DELETE FROM carts WHERE id = $1`, [existing.id]);
-  return "deleted";
+  return rows[0]?.action ?? "not_found";
 };
 
 export const clearCartByUser = async (userId: string): Promise<void> => {

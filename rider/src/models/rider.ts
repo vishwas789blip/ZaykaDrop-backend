@@ -5,8 +5,6 @@ export interface IRider {
   userId: string;
   picture: string;
   phoneNumber: string;
-  aadharNumber?: string;
-  drivingLicenseNumber?: string;
   isVerified: boolean;
   rating: {
     average: number;
@@ -54,6 +52,22 @@ export const findRiderByUserId = async (
   return rows[0] ? mapRiderRow(rows[0]) : null;
 };
 
+export const existsDuplicateRiderContact = async (
+  phoneNumber: string,
+  aadharNumber: string,
+  drivingLicenseNumber: string
+): Promise<boolean> => {
+  const { rows } = await getPool().query(
+    `SELECT 1 FROM riders
+     WHERE phone_number = $1
+        OR aadhar_number = $2
+        OR driving_license_number = $3
+     LIMIT 1`,
+    [phoneNumber, aadharNumber, drivingLicenseNumber]
+  );
+  return rows.length > 0;
+};
+
 export const createRider = async (data: {
   userId: string;
   picture: string;
@@ -78,7 +92,7 @@ export const createRider = async (data: {
       data.phoneNumber,
       data.aadharNumber,
       data.drivingLicenseNumber,
-      data.vehicleNumber.toUpperCase(),
+      String(data.vehicleNumber).trim().toUpperCase(),
       data.latitude,
       data.longitude,
       data.isAvailable ?? false,
@@ -86,19 +100,6 @@ export const createRider = async (data: {
     ]
   );
   return mapRiderRow(rows[0]);
-};
-
-export const markRiderVerifiedByUserId = async (
-  userId: string
-): Promise<IRider | null> => {
-  const { rows } = await getPool().query(
-    `UPDATE riders
-     SET is_verified = TRUE, updated_at = NOW()
-     WHERE user_id = $1
-     RETURNING *`,
-    [userId]
-  );
-  return rows[0] ? mapRiderRow(rows[0]) : null;
 };
 
 export const updateRiderAvailabilityAndLocation = async (
@@ -128,7 +129,7 @@ export const claimRiderUnavailable = async (
   const { rows } = await getPool().query(
     `UPDATE riders
      SET is_available = FALSE, updated_at = NOW()
-     WHERE user_id = $1 AND is_available = TRUE
+     WHERE user_id = $1 AND is_available = TRUE AND is_verified = TRUE
      RETURNING *`,
     [userId]
   );
@@ -173,20 +174,36 @@ export const findNearbyAvailableRiders = async (
   longitude: number,
   maxDistanceMeters: number = 5000
 ): Promise<IRider[]> => {
+  const latDelta = maxDistanceMeters / 111000 + 0.01;
+  const cosLat = Math.max(0.01, Math.cos((latitude * Math.PI) / 180));
+  const lngDelta = maxDistanceMeters / (111000 * cosLat) + 0.01;
+
   const { rows } = await getPool().query(
     `SELECT * FROM (
       SELECT *,
-        (6371000 * 2 * ASIN(SQRT(LEAST(1.0,
+        (6371000 * 2 * ASIN(SQRT(GREATEST(0.0, LEAST(1.0,
           POWER(SIN(RADIANS(latitude - $1) / 2), 2) +
           COS(RADIANS($1)) * COS(RADIANS(latitude)) *
           POWER(SIN(RADIANS(longitude - $2) / 2), 2)
-        )))) AS distance
+        ))))) AS distance
       FROM riders
-      WHERE is_available = TRUE AND is_verified = TRUE
+      WHERE is_available = TRUE
+        AND is_verified = TRUE
+        AND latitude BETWEEN $4 AND $5
+        AND longitude BETWEEN $6 AND $7
     ) AS r
     WHERE r.distance <= $3
-    ORDER BY r.distance ASC`,
-    [latitude, longitude, maxDistanceMeters]
+    ORDER BY r.distance ASC
+    LIMIT 20`,
+    [
+      latitude,
+      longitude,
+      maxDistanceMeters,
+      latitude - latDelta,
+      latitude + latDelta,
+      longitude - lngDelta,
+      longitude + lngDelta,
+    ]
   );
   return rows.map(mapRiderRow);
 };

@@ -34,6 +34,9 @@ const riders = [
 ];
 
 async function seed() {
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("Refusing to run destructive seed in production");
+  }
   const db = require("./dist/config/db.js");
   await db.default();
   const pool = db.getPool();

@@ -60,6 +60,35 @@ export interface IOrder {
   updatedAt: Date;
 }
 
+export const computeDistanceKm = (
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number
+): number => {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(Math.max(0, Math.min(1, a))), Math.sqrt(Math.max(0, 1 - a)));
+  return Number(Math.max(0.5, R * c).toFixed(2));
+};
+
+export const computeRiderAmount = (distanceKm: number, storedAmount?: number): number => {
+  if (typeof storedAmount === "number" && Number.isFinite(storedAmount) && storedAmount > 0) {
+    return storedAmount;
+  }
+  const safeDistance = Number.isFinite(distanceKm) && distanceKm >= 0 ? distanceKm : 3;
+  return Math.max(45, Math.ceil(safeDistance) * 18);
+};
+
+const roundMoney = (val: number): number => Math.round(val * 100) / 100;
+
 const mapOrderRow = (row: any, items: IOrderItem[]): IOrder => {
   const order: IOrder = {
     _id: row.id,
@@ -99,7 +128,12 @@ const mapOrderRow = (row: any, items: IOrderItem[]): IOrder => {
     };
   }
 
-  if (row.rider_latitude !== null && row.rider_longitude !== null && row.rider_latitude !== undefined && row.rider_longitude !== undefined) {
+  if (
+    row.rider_latitude !== null &&
+    row.rider_longitude !== null &&
+    row.rider_latitude !== undefined &&
+    row.rider_longitude !== undefined
+  ) {
     order.riderLocation = {
       latitude: Number(row.rider_latitude),
       longitude: Number(row.rider_longitude),
@@ -141,17 +175,17 @@ const hydrateOrderItems = async (
   );
 };
 
-export const createOrderAndClearCart = async (data: {
+export type CreateOrderResult =
+  | { status: "ok"; order: IOrder }
+  | { status: "empty_cart" }
+  | { status: "multi_restaurant" }
+  | { status: "item_unavailable"; itemName: string }
+  | { status: "restaurant_not_found" }
+  | { status: "restaurant_closed" }
+  | { status: "restaurant_unverified" };
+
+export const createOrderFromCartAtomic = async (data: {
   userId: string;
-  restaurantId: string;
-  restaurantName: string;
-  distance: number;
-  riderAmount: number;
-  items: IOrderItem[];
-  subtotal: number;
-  deliveryFee: number;
-  platformFee: number;
-  totalAmount: number;
   addressId: string;
   deliveryAddress: {
     formattedAddress: string;
@@ -159,17 +193,89 @@ export const createOrderAndClearCart = async (data: {
     latitude: number;
     longitude: number;
   };
-  pickupAddress: {
-    formattedAddress: string;
-    latitude: number;
-    longitude: number;
-  };
   paymentMethod: PaymentMethod;
-  paymentStatus: PaymentStatus;
-  status: OrderStatus;
-  expiredAt?: Date;
-}): Promise<IOrder> => {
+}): Promise<CreateOrderResult> => {
   return withTransaction(async (client) => {
+    const { rows: cartRows } = await client.query(
+      `SELECT
+         c.id AS cart_id,
+         c.restaurant_id AS cart_restaurant_id,
+         c.quantity AS cart_quantity,
+         m.id AS menu_id,
+         m.name AS menu_name,
+         m.price AS menu_price,
+         m.is_available AS menu_is_available,
+         r.id AS rest_id,
+         r.name AS rest_name,
+         r.is_open AS rest_is_open,
+         r.is_verified AS rest_is_verified,
+         r.latitude AS rest_latitude,
+         r.longitude AS rest_longitude,
+         r.formatted_address AS rest_formatted_address
+       FROM carts c
+       INNER JOIN menu_items m ON m.id = c.item_id
+       INNER JOIN restaurants r ON r.id = c.restaurant_id
+       WHERE c.user_id = $1
+       FOR UPDATE OF c`,
+      [data.userId]
+    );
+
+    if (cartRows.length === 0) {
+      return { status: "empty_cart" };
+    }
+
+    const restaurantId = cartRows[0].rest_id as string;
+    if (!cartRows.every((r) => r.cart_restaurant_id === restaurantId)) {
+      return { status: "multi_restaurant" };
+    }
+
+    const restRow = cartRows[0];
+    if (!restRow.rest_id) {
+      return { status: "restaurant_not_found" };
+    }
+    if (!restRow.rest_is_verified) {
+      return { status: "restaurant_unverified" };
+    }
+    if (!restRow.rest_is_open) {
+      return { status: "restaurant_closed" };
+    }
+
+    let subtotal = 0;
+    const orderItems: IOrderItem[] = [];
+    for (const row of cartRows) {
+      if (!row.menu_is_available) {
+        return { status: "item_unavailable", itemName: row.menu_name };
+      }
+      const price = Number(row.menu_price);
+      const quantity = Number(row.cart_quantity);
+      subtotal += price * quantity;
+      orderItems.push({
+        itemId: row.menu_id,
+        name: row.menu_name,
+        price,
+        quantity,
+      });
+    }
+
+    subtotal = roundMoney(subtotal);
+    const deliveryFee = subtotal < 250 ? 49 : 0;
+    const platformFee = 7;
+    const totalAmount = roundMoney(subtotal + deliveryFee + platformFee);
+
+    const restLat = Number(restRow.rest_latitude);
+    const restLng = Number(restRow.rest_longitude);
+    const distance = computeDistanceKm(
+      restLat,
+      restLng,
+      data.deliveryAddress.latitude,
+      data.deliveryAddress.longitude
+    );
+    const riderAmount = computeRiderAmount(distance);
+    const expiredAt =
+      data.paymentMethod !== "COD"
+        ? new Date(Date.now() + 10 * 60 * 1000)
+        : null;
+
     const { rows } = await client.query(
       `INSERT INTO orders (
         user_id, restaurant_id, restaurant_name, rider_id, distance, rider_amount,
@@ -182,37 +288,34 @@ export const createOrderAndClearCart = async (data: {
         $6, $7, $8, $9, $10,
         $11, $12, $13, $14,
         $15, $16, $17,
-        $18, $19, $20, $21
+        'placed', $18, 'pending', $19
       )
       RETURNING *`,
       [
         data.userId,
-        data.restaurantId,
-        data.restaurantName,
-        data.distance,
-        data.riderAmount,
-        data.subtotal,
-        data.deliveryFee,
-        data.platformFee,
-        data.totalAmount,
+        restaurantId,
+        restRow.rest_name,
+        distance,
+        riderAmount,
+        subtotal,
+        deliveryFee,
+        platformFee,
+        totalAmount,
         data.addressId,
         data.deliveryAddress.formattedAddress,
         data.deliveryAddress.mobile,
         data.deliveryAddress.latitude,
         data.deliveryAddress.longitude,
-        data.pickupAddress.formattedAddress,
-        data.pickupAddress.latitude,
-        data.pickupAddress.longitude,
-        data.status,
+        restRow.rest_formatted_address || restRow.rest_name,
+        restLat,
+        restLng,
         data.paymentMethod,
-        data.paymentStatus,
-        data.expiredAt ?? null,
+        expiredAt,
       ]
     );
 
     const createdRow = rows[0];
-
-    for (const item of data.items) {
+    for (const item of orderItems) {
       await client.query(
         `INSERT INTO order_items (order_id, item_id, name, price, quantity)
          VALUES ($1, $2, $3, $4, $5)`,
@@ -222,7 +325,7 @@ export const createOrderAndClearCart = async (data: {
 
     await client.query(`DELETE FROM carts WHERE user_id = $1`, [data.userId]);
 
-    return mapOrderRow(createdRow, data.items);
+    return { status: "ok", order: mapOrderRow(createdRow, orderItems) };
   });
 };
 
@@ -231,7 +334,7 @@ export const findOrderById = async (id: string): Promise<IOrder | null> => {
   const { rows } = await getPool().query(
     `SELECT * FROM orders
      WHERE id = $1
-       AND (expired_at IS NULL OR expired_at > NOW() OR payment_status = 'paid')
+       AND (expired_at IS NULL OR expired_at > NOW() OR payment_status = 'paid' OR payment_method = 'COD')
      LIMIT 1`,
     [id]
   );
@@ -263,7 +366,7 @@ export const findOrdersByRestaurant = async (
   const { rows } = await getPool().query(
     `SELECT * FROM orders
      WHERE restaurant_id = $1
-       AND payment_status = 'paid'
+       AND (payment_status = 'paid' OR payment_method = 'COD')
        ${statusCondition}
      ORDER BY created_at DESC
      ${limitClause}`,
@@ -273,27 +376,50 @@ export const findOrdersByRestaurant = async (
   return hydrateOrderItems(rows);
 };
 
-export const findPaidOrdersByUser = async (userId: string): Promise<IOrder[]> => {
+export const findConfirmedOrdersByUser = async (userId: string): Promise<IOrder[]> => {
   const { rows } = await getPool().query(
     `SELECT * FROM orders
-     WHERE user_id = $1 AND payment_status = 'paid'
+     WHERE user_id = $1 AND (payment_status = 'paid' OR payment_method = 'COD')
      ORDER BY created_at DESC`,
     [userId]
   );
   return hydrateOrderItems(rows);
 };
 
-export const updateOrderStatusById = async (
+export const updateOrderStatusTransition = async (
   id: string,
-  status: OrderStatus
+  expectedCurrentStatus: OrderStatus,
+  nextStatus: OrderStatus
 ): Promise<IOrder | null> => {
   if (!isValidUUID(id)) return null;
   const { rows } = await getPool().query(
     `UPDATE orders
      SET status = $1, updated_at = NOW()
-     WHERE id = $2
+     WHERE id = $2 AND status = $3
      RETURNING *`,
-    [status, id]
+    [nextStatus, id, expectedCurrentStatus]
+  );
+  const hydrated = await hydrateOrderItems(rows);
+  return hydrated[0] ?? null;
+};
+
+export const updateOrderStatusForRiderAtomic = async (
+  id: string,
+  riderId: string,
+  expectedStatus: "rider_assigned" | "picked_up",
+  nextStatus: "picked_up" | "delivered"
+): Promise<IOrder | null> => {
+  if (!isValidUUID(id)) return null;
+  const markCodPaid = nextStatus === "delivered";
+  const { rows } = await getPool().query(
+    `UPDATE orders
+     SET
+       status = $1,
+       payment_status = CASE WHEN $5::boolean AND payment_method = 'COD' THEN 'paid' ELSE payment_status END,
+       updated_at = NOW()
+     WHERE id = $2 AND rider_id = $3 AND status = $4
+     RETURNING *`,
+    [nextStatus, id, riderId, expectedStatus, markCodPaid]
   );
   const hydrated = await hydrateOrderItems(rows);
   return hydrated[0] ?? null;
@@ -371,7 +497,9 @@ export const markOrderPaidAtomic = async (
   const { rows } = await getPool().query(
     `UPDATE orders
      SET payment_status = 'paid', expired_at = NULL, updated_at = NOW()
-     WHERE id = $1 AND payment_status <> 'paid'
+     WHERE id = $1
+       AND payment_status = 'pending'
+       AND (expired_at IS NULL OR expired_at > NOW())
      RETURNING *`,
     [orderId]
   );

@@ -47,7 +47,7 @@ const restaurants = [
   {
     name: "Biryani Brothers",
     description: "Dum biryani specialists - Hyderabadi and Lucknowi styles",
-    image: "https://images.unsplash.com/photo-1563379091339-03246963d96c?w=800",
+    image: "https://images.unsplash.com/photo-1589302168068-964664d93dc0?w=800",
     phone: "9756123450",
     isVerified: true,
     isOpen: true,
@@ -57,9 +57,9 @@ const restaurants = [
       formattedAddress: "Raj Nagar, Ghaziabad, Uttar Pradesh 201017, India",
     },
     menu: [
-      { name: "Hyderabadi Chicken Dum Biryani", description: "Slow-cooked dum biryani with whole spices", price: 320, image: "https://images.unsplash.com/photo-1563379091339-03246963d96c?w=400" },
-      { name: "Veg Dum Biryani", description: "Fragrant basmati with seasonal vegetables", price: 220, image: "https://images.unsplash.com/photo-1563379091339-03246963d96c?w=400" },
-      { name: "Mutton Biryani", description: "Tender mutton pieces with saffron-infused rice", price: 380, image: "https://images.unsplash.com/photo-1563379091339-03246963d96c?w=400" },
+      { name: "Hyderabadi Chicken Dum Biryani", description: "Slow-cooked dum biryani with whole spices", price: 320, image: "https://images.unsplash.com/photo-1589302168068-964664d93dc0?w=400" },
+      { name: "Veg Dum Biryani", description: "Fragrant basmati with seasonal vegetables", price: 220, image: "https://images.unsplash.com/photo-1631515243349-e0cb75fb8d3a?w=400" },
+      { name: "Mutton Biryani", description: "Tender mutton pieces with saffron-infused rice", price: 380, image: "https://images.unsplash.com/photo-1599043513900-ed6fe01d3833?w=400" },
       { name: "Raita", description: "Chilled cucumber yogurt dip", price: 50, image: "https://images.unsplash.com/photo-1571091718767-18b5b1457add?w=400" },
       { name: "Seekh Kebab (4 pcs)", description: "Minced meat kebabs with mint chutney", price: 160, image: "https://images.unsplash.com/photo-1529543544282-ea669407fca3?w=400" },
     ],
@@ -129,6 +129,9 @@ const restaurants = [
 ];
 
 async function seed() {
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("Refusing to run destructive seed in production");
+  }
   const db = require("./dist/config/db.js");
   await db.default();
   const pool = db.getPool();

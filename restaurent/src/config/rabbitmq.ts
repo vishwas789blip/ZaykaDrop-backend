@@ -1,49 +1,123 @@
 import amqp from "amqplib";
 
+let connection: amqp.ChannelModel | null = null;
 let channel: amqp.Channel | null = null;
-let reconnecting = false;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let retryDelayMs = 1000;
+let connecting = false;
+let closing = false;
 
-export const connectRabbitMQ = async () => {
+const MAX_RETRY_DELAY_MS = 30000;
+
+const scheduleReconnect = () => {
+  if (closing || reconnectTimer) return;
+  const delay = retryDelayMs;
+  retryDelayMs = Math.min(retryDelayMs * 2, MAX_RETRY_DELAY_MS);
+  console.warn(`Restaurant RabbitMQ reconnecting in ${delay}ms...`);
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null;
+    try {
+      await connectRabbitMQ();
+    } catch (err) {
+      console.error("Restaurant RabbitMQ reconnect failed:", (err as Error)?.message || err);
+      scheduleReconnect();
+    }
+  }, delay);
+  reconnectTimer.unref();
+};
+
+export const connectRabbitMQ = async (): Promise<void> => {
+  if (closing || connecting) return;
   const url = process.env.RABBITMQ_URL;
   if (!url) {
     throw new Error("RABBITMQ_URL is not defined");
   }
 
-  const queue = process.env.ORDER_READY_QUEUE || "order_ready_queue";
-  const connection = await amqp.connect(url);
+  connecting = true;
+  let newConn: amqp.ChannelModel | null = null;
+  try {
+    const queue = process.env.ORDER_READY_QUEUE || "order_ready_queue";
+    newConn = await amqp.connect(url);
 
-  connection.on("error", (err) => {
-    console.error("Restaurant RabbitMQ connection error:", err.message || err);
-  });
+    newConn.on("error", (err) => {
+      console.error("Restaurant RabbitMQ connection error:", err.message || err);
+    });
 
-  connection.on("close", () => {
-    console.warn("Restaurant RabbitMQ connection closed — scheduling reconnect...");
-    channel = null;
-    if (reconnecting) return;
-    reconnecting = true;
-    setTimeout(async () => {
-      reconnecting = false;
-      try {
-        await connectRabbitMQ();
-      } catch (err) {
-        console.error("Restaurant RabbitMQ reconnect failed:", err);
+    newConn.on("close", () => {
+      channel = null;
+      connection = null;
+      if (!closing) {
+        scheduleReconnect();
       }
-    }, 5000);
-  });
+    });
 
-  channel = await connection.createChannel();
+    const newChannel = await newConn.createChannel();
+    newChannel.on("error", (err) => {
+      console.error("Restaurant RabbitMQ channel error:", err.message || err);
+    });
+    newChannel.on("close", () => {
+      channel = null;
+      if (!closing && connection) {
+        scheduleReconnect();
+      }
+    });
 
-  await channel.assertQueue(queue, {
-    durable: true,
-  });
+    await newChannel.assertQueue(queue, { durable: true });
 
-  console.log("Restaurant RabbitMQ queue ready:", queue);
+    connection = newConn;
+    channel = newChannel;
+    retryDelayMs = 1000;
+    console.log("Restaurant RabbitMQ queue ready:", queue);
+  } catch (err) {
+    if (newConn) {
+      try {
+        await newConn.close();
+      } catch {
+        // ignore cleanup error
+      }
+    }
+    throw err;
+  } finally {
+    connecting = false;
+  }
 };
+
+export const startRabbitMQWithRetry = (): void => {
+  connectRabbitMQ().catch((err) => {
+    console.error("Initial Restaurant RabbitMQ connect failed:", (err as Error)?.message || err);
+    scheduleReconnect();
+  });
+};
+
+export const isRabbitMQReady = (): boolean => channel !== null;
 
 export const getChannel = () => {
   if (!channel) {
     throw new Error("RabbitMQ channel not initialized");
   }
-
   return channel;
+};
+
+export const closeRabbitMQ = async (): Promise<void> => {
+  closing = true;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  try {
+    if (channel) {
+      await channel.close();
+      channel = null;
+    }
+  } catch {
+    // ignore close error
+  }
+  try {
+    if (connection) {
+      await connection.close();
+      connection = null;
+    }
+  } catch {
+    // ignore close error
+  }
 };

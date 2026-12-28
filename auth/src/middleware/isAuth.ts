@@ -1,14 +1,9 @@
 import { Request, Response, NextFunction } from "express";
 import jwt, { JwtPayload } from "jsonwebtoken";
-import {IUser} from "../models/user.js"
-
+import { IUser } from "../models/user.js";
 
 export interface AuthenticatedRequest extends Request {
   user?: IUser | null;
-}
-
-if (!process.env.JWT_SECRET) {
-  throw new Error("JWT_SECRET is missing in .env file");
 }
 
 export const isAuth = async (
@@ -25,17 +20,23 @@ export const isAuth = async (
     }
 
     const token = authHeader.split(" ")[1];
-    if (!token ) {
+    if (!token) {
       res.status(401).json({ message: "No token provided" });
       return;
     }
 
-    const decodedValue = jwt.verify(
-      token,
-      process.env.JWT_SECRET as string
-    ) as JwtPayload;
+    const secret = process.env.JWT_SECRET;
+    if (!secret) {
+      res.status(500).json({ message: "Internal server error" });
+      return;
+    }
 
-    if (!decodedValue || !decodedValue.user) {
+    const decodedValue = jwt.verify(token, secret, {
+      algorithms: ["HS256"],
+    }) as JwtPayload;
+
+    const userId = decodedValue?.user?._id || decodedValue?.user?.id;
+    if (!decodedValue?.user || typeof userId !== "string" || !userId) {
       res.status(401).json({ message: "Invalid token" });
       return;
     }
@@ -47,8 +48,6 @@ export const isAuth = async (
       res.status(401).json({ message: "Session expired, please login again", code: "TOKEN_EXPIRED" });
       return;
     }
-    console.error("Auth error:", error);
     res.status(401).json({ message: "Unauthorized, invalid token" });
   }
 };
-

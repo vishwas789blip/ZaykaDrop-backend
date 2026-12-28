@@ -1,11 +1,13 @@
-import mongoose, { Schema, Document } from 'mongoose';
+import mongoose, { Schema, Document } from "mongoose";
+
+export type UserRole = "customer" | "rider" | "seller" | null;
 
 export interface IUser extends Document {
   name: string;
   email: string;
   password?: string;
   image?: string;
-  role: string;
+  role: UserRole;
 }
 
 const UserSchema: Schema = new Schema<IUser>(
@@ -19,16 +21,19 @@ const UserSchema: Schema = new Schema<IUser>(
       type: String,
       required: true,
       unique: true,
+      lowercase: true,
+      trim: true,
     },
     password: {
       type: String,
-      select: false, 
+      select: false,
     },
     image: {
-      type: String, 
+      type: String,
     },
     role: {
       type: String,
+      enum: ["customer", "rider", "seller", null],
       default: null,
     },
   },

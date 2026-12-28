@@ -2,17 +2,20 @@ import { isValidUUID } from "../config/db.js";
 import { AuthenticatedRequest } from "../middleware/isAuth.js";
 import { tryCatch } from "../middleware/tryCatch.js";
 import {
+  addCartItemAtomic,
   clearCartByUser,
   decrementOrDeleteCartItem,
-  findDifferentRestaurantInCart,
   findPopulatedCartByUser,
-  upsertIncrementCartItem,
 } from "../models/cart.js";
 import { findAvailableMenuItem } from "../models/MenuItems.js";
 
 export const addToCart = tryCatch(async (req: AuthenticatedRequest, res) => {
   if (!req.user) {
     return res.status(401).json({ message: "Please login" });
+  }
+
+  if (!req.body || typeof req.body !== "object") {
+    return res.status(400).json({ message: "Request body is required" });
   }
 
   const userId = req.user._id;
@@ -24,37 +27,27 @@ export const addToCart = tryCatch(async (req: AuthenticatedRequest, res) => {
     !isValidUUID(restaurantId) ||
     !isValidUUID(itemId)
   ) {
-    return res.status(400).json({
-      message: "Invalid restaurant and item id",
+    return res.status(400).json({ message: "Invalid restaurant and item id" });
+  }
+
+  const menuItem = await findAvailableMenuItem(itemId, restaurantId);
+  if (!menuItem) {
+    return res.status(404).json({
+      message: "Item not found, unavailable, or does not belong to this restaurant",
     });
   }
 
-  const cartFromDifferentRestaurant = await findDifferentRestaurantInCart(
-    userId,
-    restaurantId
-  );
-
-  if (cartFromDifferentRestaurant) {
+  const result = await addCartItemAtomic(userId, restaurantId, itemId);
+  if (result.status === "different_restaurant") {
     return res.status(400).json({
       message:
         "You can order from only one restaurant at a time. Please clear cart first to add items from this restaurant.",
     });
   }
 
-  const menuItem = await findAvailableMenuItem(itemId, restaurantId);
-
-  if (!menuItem) {
-    return res.status(404).json({
-      message:
-        "Item not found, unavailable, or does not belong to this restaurant",
-    });
-  }
-
-  const cartItem = await upsertIncrementCartItem(userId, restaurantId, itemId);
-
   return res.json({
     message: "Item added to cart",
-    cart: cartItem,
+    cart: result.cart,
   });
 });
 
@@ -73,16 +66,11 @@ export const removeFromCart = tryCatch(async (req: AuthenticatedRequest, res) =>
   }
 
   const itemId = req.params.itemId as string;
-  if (!itemId) {
-    return res.status(400).json({ message: "Item id is required" });
-  }
-
-  if (!isValidUUID(itemId)) {
+  if (!itemId || !isValidUUID(itemId)) {
     return res.status(400).json({ message: "Invalid item id" });
   }
 
   const result = await decrementOrDeleteCartItem(req.user._id, itemId);
-
   if (result === "not_found") {
     return res.status(404).json({ message: "Item not found in cart" });
   }

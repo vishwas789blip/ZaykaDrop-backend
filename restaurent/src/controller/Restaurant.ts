@@ -12,10 +12,17 @@ import {
 } from "../models/Restaurant.js";
 import getBuffer from "../config/datauri.js";
 
+const isValidCoords = (lat: number, lng: number): boolean =>
+  Number.isFinite(lat) &&
+  Number.isFinite(lng) &&
+  lat >= -90 &&
+  lat <= 90 &&
+  lng >= -180 &&
+  lng <= 180;
+
 export const addRestaurant = tryCatch(
   async (req: AuthenticatedRequest, res) => {
     const user = req.user;
-
     if (!user?._id) {
       return res.status(401).json({ message: "Unauthorized" });
     }
@@ -27,10 +34,22 @@ export const addRestaurant = tryCatch(
       });
     }
 
-    const { name, description, latitude, longitude, formattedAddress, phone } =
-      req.body;
+    if (!req.body || typeof req.body !== "object") {
+      return res.status(400).json({ message: "Request body is required" });
+    }
 
-    if (!name || !description || !phone || !formattedAddress) {
+    const { name, description, latitude, longitude, formattedAddress, phone } = req.body;
+
+    if (
+      typeof name !== "string" ||
+      !name.trim() ||
+      typeof description !== "string" ||
+      !description.trim() ||
+      typeof phone !== "string" ||
+      !phone.trim() ||
+      typeof formattedAddress !== "string" ||
+      !formattedAddress.trim()
+    ) {
       return res.status(400).json({ message: "All fields are required" });
     }
 
@@ -39,13 +58,15 @@ export const addRestaurant = tryCatch(
     if (
       latitude === undefined ||
       longitude === undefined ||
-      !Number.isFinite(parsedLat) ||
-      !Number.isFinite(parsedLng)
+      latitude === "" ||
+      longitude === "" ||
+      !isValidCoords(parsedLat, parsedLng)
     ) {
       return res.status(400).json({ message: "Valid coordinates are required" });
     }
 
-    if (!/^\d{10}$/.test(phone)) {
+    const trimmedPhone = phone.trim();
+    if (!/^\d{10}$/.test(trimmedPhone)) {
       return res.status(400).json({ message: "Invalid phone number" });
     }
 
@@ -65,13 +86,10 @@ export const addRestaurant = tryCatch(
         `${process.env.UTILS_SERVICE}/api/upload`,
         {
           buffer: fileBuffer.content,
-          name: file.originalname,
-          type: file.mimetype,
         },
         {
-          headers: {
-            "x-internal-key": process.env.INTERNAL_SERVICE_KEY || "",
-          },
+          headers: { "x-internal-key": process.env.INTERNAL_SERVICE_KEY || "" },
+          timeout: 15000,
         }
       );
       uploadResult = data;
@@ -80,19 +98,19 @@ export const addRestaurant = tryCatch(
       return res.status(502).json({ message: "Image upload service failed" });
     }
 
-    if (!uploadResult?.url) {
-      return res.status(500).json({ message: "Image upload failed" });
+    if (!uploadResult?.url || typeof uploadResult.url !== "string") {
+      return res.status(502).json({ message: "Image upload failed" });
     }
 
     const newRestaurant = await createRestaurant({
-      name,
-      description,
-      phone,
+      name: name.trim(),
+      description: description.trim(),
+      phone: trimmedPhone,
       image: uploadResult.url,
       ownerId: user._id,
-      latitude: Number(latitude),
-      longitude: Number(longitude),
-      formattedAddress,
+      latitude: parsedLat,
+      longitude: parsedLng,
+      formattedAddress: formattedAddress.trim(),
       isVerified: false,
     });
 
@@ -110,22 +128,24 @@ export const fetchMyRestaurant = tryCatch(
     }
 
     const foundRestaurant = await findRestaurantByOwnerId(req.user._id);
-
     if (!foundRestaurant) {
       return res.status(404).json({ message: "Restaurant not found" });
     }
 
     if (!req.user.restaurantId) {
+      const secret = process.env.JWT_SECRET;
+      if (!secret) {
+        return res.status(500).json({ message: "Internal server error" });
+      }
       const updatedUser: IUser & { restaurantId: string } = {
         ...req.user,
         restaurantId: foundRestaurant._id.toString(),
       };
 
-      const token = jwt.sign(
-        { user: updatedUser },
-        process.env.JWT_SECRET as string,
-        { expiresIn: "7d" }
-      );
+      const token = jwt.sign({ user: updatedUser }, secret, {
+        algorithm: "HS256",
+        expiresIn: "7d",
+      });
 
       return res.status(200).json({
         message: "Restaurant fetched successfully with session upgrade",
@@ -144,28 +164,21 @@ export const fetchMyRestaurant = tryCatch(
 export const updateStatusRestaurant = tryCatch(
   async (req: AuthenticatedRequest, res) => {
     if (!req.user) {
-      return res.status(403).json({
-        message: "Please login",
-      });
+      return res.status(401).json({ message: "Please login" });
+    }
+
+    if (!req.body || typeof req.body !== "object") {
+      return res.status(400).json({ message: "Request body is required" });
     }
 
     const { status } = req.body;
-
     if (typeof status !== "boolean") {
-      return res.status(400).json({
-        message: "Status must be a boolean",
-      });
+      return res.status(400).json({ message: "Status must be a boolean" });
     }
 
-    const restaurant = await updateRestaurantStatusByOwner(
-      req.user._id,
-      status
-    );
-
+    const restaurant = await updateRestaurantStatusByOwner(req.user._id, status);
     if (!restaurant) {
-      return res.status(404).json({
-        message: "Restaurant not found",
-      });
+      return res.status(404).json({ message: "Restaurant not found" });
     }
 
     return res.json({
@@ -178,22 +191,25 @@ export const updateStatusRestaurant = tryCatch(
 export const updateRestaurant = tryCatch(
   async (req: AuthenticatedRequest, res) => {
     if (!req.user) {
-      return res.status(403).json({ message: "Please login" });
+      return res.status(401).json({ message: "Please login" });
+    }
+
+    if (!req.body || typeof req.body !== "object") {
+      return res.status(400).json({ message: "Request body is required" });
     }
 
     const { name, description, phone } = req.body;
 
-    if (phone && !/^\d{10}$/.test(phone)) {
+    if (phone !== undefined && (typeof phone !== "string" || !/^\d{10}$/.test(phone.trim()))) {
       return res.status(400).json({ message: "Invalid phone number" });
     }
 
     const updates: { name?: string; description?: string; phone?: string } = {};
-    if (name) updates.name = name;
-    if (description) updates.description = description;
-    if (phone) updates.phone = phone;
+    if (typeof name === "string" && name.trim()) updates.name = name.trim();
+    if (typeof description === "string") updates.description = description.trim();
+    if (typeof phone === "string" && phone.trim()) updates.phone = phone.trim();
 
     const restaurant = await updateRestaurantByOwner(req.user._id, updates);
-
     if (!restaurant) {
       return res.status(404).json({ message: "Restaurant not found" });
     }
@@ -216,18 +232,22 @@ export const getNearByRestaurant = tryCatch(async (req, res) => {
     longitude === undefined ||
     latitude === "" ||
     longitude === "" ||
-    !Number.isFinite(parsedLat) ||
-    !Number.isFinite(parsedLng)
+    !isValidCoords(parsedLat, parsedLng)
   ) {
     return res.status(400).json({
       message: "Latitude and longitude are required",
     });
   }
 
+  const safeRadius =
+    Number.isFinite(parsedRadius) && parsedRadius > 0
+      ? Math.min(parsedRadius, 50000)
+      : 5000;
+
   const restaurants = await findNearbyRestaurants(
     parsedLat,
     parsedLng,
-    Number.isFinite(parsedRadius) && parsedRadius > 0 ? parsedRadius : 5000,
+    safeRadius,
     typeof search === "string" ? search.trim() : ""
   );
 
@@ -236,13 +256,11 @@ export const getNearByRestaurant = tryCatch(async (req, res) => {
 
 export const fetchSingleRestaurant = tryCatch(async (req, res) => {
   const id = req.params.id as string;
-
   if (!id) {
     return res.status(400).json({ message: "Restaurant id is required" });
   }
 
   const restaurant = await findRestaurantById(id);
-
   if (!restaurant) {
     return res.status(404).json({ message: "Restaurant not found" });
   }

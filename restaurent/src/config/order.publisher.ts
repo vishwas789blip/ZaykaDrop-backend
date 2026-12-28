@@ -1,16 +1,18 @@
-import { getChannel } from "./rabbitmq";
+import { getChannel } from "./rabbitmq.js";
 
-export const publishEvent = async (
-    queueName: string, 
-    type: string, 
-    data: any
-) => {
-    const channel = getChannel();
-    channel.sendToQueue(
-        queueName,
-        Buffer.from(JSON.stringify({ type, data })),
-        { persistent: true } // durable queue ke saath persistent message bhi zaroori
-    );
-
-    console.log(`Event published to ${queueName}:`, { type, data });
+export const publishEvent = (
+  queueName: string,
+  type: string,
+  data: any
+): boolean => {
+  const channel = getChannel();
+  const sent = channel.sendToQueue(
+    queueName,
+    Buffer.from(JSON.stringify({ type, data })),
+    { persistent: true }
+  );
+  if (!sent) {
+    console.warn(`RabbitMQ write buffer full for queue ${queueName}, event=${type}`);
+  }
+  return sent;
 };

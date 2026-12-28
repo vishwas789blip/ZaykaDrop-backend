@@ -27,7 +27,7 @@ const resolveSslConfig = (
   }
 
   const rejectUnauthorized =
-    process.env.DATABASE_SSL_REJECT_UNAUTHORIZED === "true";
+    process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== "false";
 
   if (sslEnv === "true" || (pgSslMode && pgSslMode !== "disable")) {
     return { rejectUnauthorized };
@@ -51,9 +51,15 @@ const resolveSslConfig = (
 
 const buildPoolConfig = (): PoolConfig => {
   const connectionString = getConnectionString();
+  const commonOpts: PoolConfig = {
+    max: 10,
+    connectionTimeoutMillis: 10000,
+    idleTimeoutMillis: 30000,
+  };
 
   if (connectionString) {
     return {
+      ...commonOpts,
       connectionString,
       ssl: resolveSslConfig(connectionString),
     };
@@ -63,7 +69,11 @@ const buildPoolConfig = (): PoolConfig => {
   const user = process.env.PGUSER;
   const database = process.env.PGDATABASE;
   const password = process.env.PGPASSWORD;
-  const port = process.env.PGPORT ? Number(process.env.PGPORT) : 5432;
+  const parsedPort = process.env.PGPORT ? Number(process.env.PGPORT) : 5432;
+  const port =
+    Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535
+      ? parsedPort
+      : 5432;
 
   if (!host || !user || !database) {
     throw new Error(
@@ -72,6 +82,7 @@ const buildPoolConfig = (): PoolConfig => {
   }
 
   return {
+    ...commonOpts,
     host,
     port,
     user,
@@ -88,12 +99,20 @@ export const getPool = (): Pool => {
     poolInstance = new Pool(buildPoolConfig());
     poolInstance.on("error", (err) => {
       console.error(
-        "Unexpected error on idle PostgreSQL client (will reconnect automatically):",
+        "Unexpected error on idle PostgreSQL client:",
         err.message || err
       );
     });
   }
   return poolInstance;
+};
+
+export const closePool = async (): Promise<void> => {
+  if (poolInstance) {
+    const p = poolInstance;
+    poolInstance = null;
+    await p.end();
+  }
 };
 
 const UUID_REGEX =
